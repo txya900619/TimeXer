@@ -1,16 +1,18 @@
-from data_provider.data_factory import data_provider
-from exp.exp_basic import Exp_Basic
-from utils.tools import EarlyStopping, adjust_learning_rate, visual
-from utils.metrics import metric
-import torch
-import torch.nn as nn
-from torch import optim
 import os
 import time
 import warnings
-import numpy as np
 
-warnings.filterwarnings('ignore')
+import numpy as np
+import torch
+import torch.nn as nn
+from torch import optim
+
+from data_provider.data_factory import data_provider
+from exp.exp_basic import Exp_Basic
+from utils.metrics import metric
+from utils.tools import EarlyStopping, adjust_learning_rate, visual
+
+warnings.filterwarnings("ignore")
 
 
 class Exp_Long_Term_Forecast(Exp_Basic):
@@ -24,8 +26,8 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             model = nn.DataParallel(model, device_ids=self.args.device_ids)
         return model
 
-    def _get_data(self, flag):
-        data_set, data_loader = data_provider(self.args, flag)
+    def _get_data(self, flag, k_fold_iter=0):
+        data_set, data_loader = data_provider(self.args, flag, k_fold_iter)
         return data_set, data_loader
 
     def _select_optimizer(self):
@@ -40,46 +42,85 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         total_loss = []
         self.model.eval()
         with torch.no_grad():
-            for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(vali_loader):
-                batch_x = batch_x.float().to(self.device)
-                batch_y = batch_y.float()
+            for lot_id in vali_data.get_lot_ids():
+                items = vali_data.get_item_by_lot_id(lot_id)
+                current_y_input = torch.zeros(
+                    (1, self.args.label_len - 1, 3), device=self.device
+                )
+                current_y_input = torch.cat(
+                    [current_y_input, items[0][1][-1:].unsqueeze(0).to(self.device)],
+                    dim=1,
+                )
 
-                batch_x_mark = batch_x_mark.float().to(self.device)
-                batch_y_mark = batch_y_mark.float().to(self.device)
+                for i, item in enumerate(items):
+                    if i == 0 or i > len(items) - self.args.pred_len:
+                        continue
+                    if self.args.pred_len > 1 and i % self.args.pred_len != 1:
+                        continue
+                    x, y = item
+                    x = x.unsqueeze(0).float().to(self.device)
+                    outputs = self.model(x, None, current_y_input, None)
+                    loss = criterion(
+                        outputs.cpu(), y[-self.args.pred_len :, :].unsqueeze(0)
+                    )
+                    total_loss.append(loss)
+                    current_y_input = torch.cat([current_y_input, outputs], dim=1)
+                    current_y_input = current_y_input[:, self.args.pred_len :, :]
 
-                # decoder input
-                dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
-                dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
-                # encoder - decoder
-                if self.args.use_amp:
-                    with torch.cuda.amp.autocast():
-                        if self.args.output_attention:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                        else:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
-                else:
-                    if self.args.output_attention:
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                    else:
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
-                f_dim = -1 if self.args.features == 'MS' else 0
-                outputs = outputs[:, -self.args.pred_len:, f_dim:]
-                batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
+        # with torch.no_grad():
+        #     for i, (batch_x, batch_y) in enumerate(vali_loader):
+        #         batch_x = batch_x.float().to(self.device)
+        #         batch_y = batch_y.float()
 
-                pred = outputs.detach().cpu()
-                true = batch_y.detach().cpu()
+        #         batch_x_mark = None
+        #         batch_y_mark = None
 
-                loss = criterion(pred, true)
+        #         # decoder input
+        #         # dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len :, :]).float()
+        #         # dec_inp = (
+        #         #     torch.cat([batch_y[:, : self.args.label_len, :], dec_inp], dim=1)
+        #         #     .float()
+        #         #     .to(self.device)
+        #         # )
+        #         dec_inp = batch_y[:, : -self.args.pred_len, :].to(self.device)
+        #         # encoder - decoder
+        #         if self.args.use_amp:
+        #             with torch.cuda.amp.autocast():
+        #                 if self.args.output_attention:
+        #                     outputs = self.model(
+        #                         batch_x, batch_x_mark, dec_inp, batch_y_mark
+        #                     )[0]
+        #                 else:
+        #                     outputs = self.model(
+        #                         batch_x, batch_x_mark, dec_inp, batch_y_mark
+        #                     )
+        #         else:
+        #             if self.args.output_attention:
+        #                 outputs = self.model(
+        #                     batch_x, batch_x_mark, dec_inp, batch_y_mark
+        #                 )[0]
+        #             else:
+        #                 outputs = self.model(
+        #                     batch_x, batch_x_mark, dec_inp, batch_y_mark
+        #                 )
+        #         # f_dim = -1 if self.args.features == "MS" else 0
+        #         outputs = outputs[:, -self.args.pred_len :, :]
+        #         batch_y = batch_y[:, -self.args.pred_len :, :].to(self.device)
 
-                total_loss.append(loss)
+        #         pred = outputs.detach().cpu()
+        #         true = batch_y.detach().cpu()
+
+        #         loss = criterion(pred, true)
+
+        #         total_loss.append(loss)
         total_loss = np.average(total_loss)
         self.model.train()
         return total_loss
 
-    def train(self, setting):
-        train_data, train_loader = self._get_data(flag='train')
-        vali_data, vali_loader = self._get_data(flag='val')
-        test_data, test_loader = self._get_data(flag='test')
+    def train(self, setting, ii=0):
+        train_data, train_loader = self._get_data(flag="train", k_fold_iter=ii)
+        vali_data, vali_loader = self._get_data(flag="val", k_fold_iter=ii)
+        test_data, test_loader = self._get_data(flag="test", k_fold_iter=ii)
 
         path = os.path.join(self.args.checkpoints, setting)
         if not os.path.exists(path):
@@ -102,49 +143,65 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
             self.model.train()
             epoch_time = time.time()
-            for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(train_loader):
+            for i, (batch_x, batch_y) in enumerate(train_loader):
                 iter_count += 1
                 model_optim.zero_grad()
                 batch_x = batch_x.float().to(self.device)
 
                 batch_y = batch_y.float().to(self.device)
-                batch_x_mark = batch_x_mark.float().to(self.device)
-                batch_y_mark = batch_y_mark.float().to(self.device)
+                batch_x_mark = None
+                batch_y_mark = None
 
                 # decoder input
-                dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
-                dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
-
+                dec_inp = batch_y[:, : -self.args.pred_len, :]
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
                         if self.args.output_attention:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
+                            outputs = self.model(
+                                batch_x, batch_x_mark, dec_inp, batch_y_mark
+                            )[0]
                         else:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                            outputs = self.model(
+                                batch_x, batch_x_mark, dec_inp, batch_y_mark
+                            )
 
-                        f_dim = -1 if self.args.features == 'MS' else 0
-                        outputs = outputs[:, -self.args.pred_len:, f_dim:]
-                        batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
+                        f_dim = -1 if self.args.features == "MS" else 0
+                        outputs = outputs[:, -self.args.pred_len :, :]
+                        batch_y = batch_y[:, -self.args.pred_len :, :]
                         loss = criterion(outputs, batch_y)
                         train_loss.append(loss.item())
                 else:
                     if self.args.output_attention:
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
+                        outputs = self.model(
+                            batch_x, batch_x_mark, dec_inp, batch_y_mark
+                        )[0]
                     else:
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        outputs = self.model(
+                            batch_x, batch_x_mark, dec_inp, batch_y_mark
+                        )
 
-                    f_dim = -1 if self.args.features == 'MS' else 0
-                    outputs = outputs[:, -self.args.pred_len:, f_dim:]
-                    batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
+                    f_dim = -1 if self.args.features == "MS" else 0
+                    outputs = outputs[:, -self.args.pred_len :, f_dim:]
+                    batch_y = batch_y[:, -self.args.pred_len :, f_dim:].to(self.device)
                     loss = criterion(outputs, batch_y)
                     train_loss.append(loss.item())
 
                 if (i + 1) % 100 == 0:
-                    print("\titers: {0}, epoch: {1} | loss: {2:.7f}".format(i + 1, epoch + 1, loss.item()))
+                    print(
+                        "\titers: {0}, epoch: {1} | loss: {2:.7f}".format(
+                            i + 1, epoch + 1, loss.item()
+                        )
+                    )
                     speed = (time.time() - time_now) / iter_count
-                    left_time = speed * ((self.args.train_epochs - epoch) * train_steps - i)
-                    print('\tspeed: {:.4f}s/iter; left time: {:.4f}s'.format(speed, left_time))
+                    left_time = speed * (
+                        (self.args.train_epochs - epoch) * train_steps - i
+                    )
+                    print(
+                        "\tspeed: {:.4f}s/iter; left time: {:.4f}s".format(
+                            speed, left_time
+                        )
+                    )
                     iter_count = 0
                     time_now = time.time()
 
@@ -161,8 +218,11 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             vali_loss = self.vali(vali_data, vali_loader, criterion)
             test_loss = self.vali(test_data, test_loader, criterion)
 
-            print("Epoch: {0}, Steps: {1} | Train Loss: {2:.7f} Vali Loss: {3:.7f} Test Loss: {4:.7f}".format(
-                epoch + 1, train_steps, train_loss, vali_loss, test_loss))
+            print(
+                "Epoch: {0}, Steps: {1} | Train Loss: {2:.7f} Vali Loss: {3:.7f} Test Loss: {4:.7f}".format(
+                    epoch + 1, train_steps, train_loss, vali_loss, test_loss
+                )
+            )
             early_stopping(vali_loss, self.model, path)
             if early_stopping.early_stop:
                 print("Early stopping")
@@ -170,63 +230,99 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
             adjust_learning_rate(model_optim, epoch + 1, self.args)
 
-        best_model_path = path + '/' + 'checkpoint.pth'
+        best_model_path = path + "/" + "checkpoint.pth"
         self.model.load_state_dict(torch.load(best_model_path))
 
         return self.model
 
-    def test(self, setting, test=0):
-        test_data, test_loader = self._get_data(flag='test')
-        if test:
-            print('loading model')
-            self.model.load_state_dict(torch.load(os.path.join('./checkpoints/' + setting, 'checkpoint.pth')))
+    def test(self, setting, ii=0):
+        test_data, test_loader = self._get_data(flag="test", k_fold_iter=ii)
 
-        preds = []
-        trues = []
-        folder_path = './test_results/' + setting + '/'
+        print("loading model")
+        self.model.load_state_dict(
+            torch.load(os.path.join("./checkpoints/" + setting, "checkpoint.pth"))
+        )
+
+        folder_path = "./test_results/" + setting + "/"
         if not os.path.exists(folder_path):
             os.makedirs(folder_path)
 
         self.model.eval()
         with torch.no_grad():
-            for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(test_loader):
+            preds = []
+            targets = []
+            for lot_id in test_data.get_lot_ids():
+                items = test_data.get_item_by_lot_id(lot_id)
+                current_y_input = torch.zeros(
+                    (1, self.args.label_len - 1, 3), device=self.device
+                )
+                current_y_input = torch.cat(
+                    [current_y_input, items[0][1][-1:].unsqueeze(0).to(self.device)],
+                    dim=1,
+                )
+
+                for i, item in enumerate(items):
+                    if i == 0 or i > len(items) - self.args.pred_len:
+                        continue
+                    if self.args.pred_len > 1 and i % self.args.pred_len != 1:
+                        continue
+                    x, y = item
+                    targets.append(y[-self.args.pred_len :, :].unsqueeze(0))
+                    x = x.unsqueeze(0).float().to(self.device)
+                    outputs = self.model(x, None, current_y_input, None)
+                    preds.append(outputs)
+                    current_y_input = torch.cat([current_y_input, outputs], dim=1)
+                    current_y_input = current_y_input[:, self.args.pred_len :, :]
+
+            preds = torch.cat(preds, dim=1).cpu().numpy()
+            targets = torch.cat(targets, dim=1).cpu().numpy()
+            mae, mse, rmse, mape, mspe = metric(preds, targets)
+            print("mse:{}, mae:{}".format(mse, mae))
+            f = open("result_long_term_forecast_ar.txt", "a")
+            f.write(setting + "  \n")
+            f.write("mse:{}, mae:{}".format(mse, mae))
+            f.write("\n")
+            f.write("\n")
+            f.close()
+
+            preds = []
+            trues = []
+
+            for i, (batch_x, batch_y) in enumerate(test_loader):
                 batch_x = batch_x.float().to(self.device)
                 batch_y = batch_y.float().to(self.device)
 
-                batch_x_mark = batch_x_mark.float().to(self.device)
-                batch_y_mark = batch_y_mark.float().to(self.device)
+                batch_x_mark = None
+                batch_y_mark = None
 
                 # decoder input
-                dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
-                dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
+                dec_inp = batch_y[:, : -self.args.pred_len, :]
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
                         if self.args.output_attention:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
+                            outputs = self.model(
+                                batch_x, batch_x_mark, dec_inp, batch_y_mark
+                            )[0]
                         else:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                            outputs = self.model(
+                                batch_x, batch_x_mark, dec_inp, batch_y_mark
+                            )
                 else:
                     if self.args.output_attention:
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
+                        outputs = self.model(
+                            batch_x, batch_x_mark, dec_inp, batch_y_mark
+                        )[0]
 
                     else:
-                        outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        outputs = self.model(
+                            batch_x, batch_x_mark, dec_inp, batch_y_mark
+                        )
 
-                f_dim = -1 if self.args.features == 'MS' else 0
-                outputs = outputs[:, -self.args.pred_len:, :]
-                batch_y = batch_y[:, -self.args.pred_len:, :].to(self.device)
+                outputs = outputs[:, -self.args.pred_len :, :]
+                batch_y = batch_y[:, -self.args.pred_len :, :]
                 outputs = outputs.detach().cpu().numpy()
                 batch_y = batch_y.detach().cpu().numpy()
-                if test_data.scale and self.args.inverse:
-                    shape = batch_y.shape
-                    if self.args.features == 'MS':
-                        outputs = np.tile(outputs, [1, 1, batch_y.shape[-1]])
-                    outputs = test_data.inverse_transform(outputs.reshape(shape[0] * shape[1], -1)).reshape(shape)
-                    batch_y = test_data.inverse_transform(batch_y.reshape(shape[0] * shape[1], -1)).reshape(shape)
-        
-                outputs = outputs[:, :, f_dim:]
-                batch_y = batch_y[:, :, f_dim:]
 
                 pred = outputs
                 true = batch_y
@@ -235,36 +331,49 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 trues.append(true)
                 if i % 20 == 0:
                     input = batch_x.detach().cpu().numpy()
+                    """
                     if test_data.scale and self.args.inverse:
                         shape = input.shape
-                        input = test_data.inverse_transform(input.reshape(shape[0] * shape[1], -1)).reshape(shape)
-                    gt = np.concatenate((input[0, :, -1], true[0, :, -1]), axis=0)
-                    pd = np.concatenate((input[0, :, -1], pred[0, :, -1]), axis=0)
-                    visual(gt, pd, os.path.join(folder_path, str(i) + '.pdf'))
+                        input = test_data.inverse_transform(input.squeeze(0)).reshape(shape)
+                    """
+                    for wafer in range(true.shape[-1]):
+                        gt = np.concatenate(
+                            (input[0, :, wafer], true[0, :, wafer]), axis=0
+                        )
+                        pd = np.concatenate(
+                            (input[0, :, wafer], pred[0, :, wafer]), axis=0
+                        )
+                        visual(
+                            gt,
+                            pd,
+                            os.path.join(
+                                folder_path, str(i) + "_w" + str(wafer) + "_" + ".pdf"
+                            ),
+                        )
 
         preds = np.concatenate(preds, axis=0)
         trues = np.concatenate(trues, axis=0)
-        print('test shape:', preds.shape, trues.shape)
+        print("test shape:", preds.shape, trues.shape)
         preds = preds.reshape(-1, preds.shape[-2], preds.shape[-1])
         trues = trues.reshape(-1, trues.shape[-2], trues.shape[-1])
-        print('test shape:', preds.shape, trues.shape)
+        print("test shape:", preds.shape, trues.shape)
 
         # result save
-        folder_path = './results/' + setting + '/'
+        folder_path = "./results/" + setting + "/"
         if not os.path.exists(folder_path):
             os.makedirs(folder_path)
 
         mae, mse, rmse, mape, mspe = metric(preds, trues)
-        print('mse:{}, mae:{}'.format(mse, mae))
-        f = open("result_long_term_forecast.txt", 'a')
+        print("mse:{}, mae:{}".format(mse, mae))
+        f = open("result_long_term_forecast.txt", "a")
         f.write(setting + "  \n")
-        f.write('mse:{}, mae:{}'.format(mse, mae))
-        f.write('\n')
-        f.write('\n')
+        f.write("mse:{}, mae:{}".format(mse, mae))
+        f.write("\n")
+        f.write("\n")
         f.close()
 
-        np.save(folder_path + 'metrics.npy', np.array([mae, mse, rmse, mape, mspe]))
-        np.save(folder_path + 'pred.npy', preds)
-        np.save(folder_path + 'true.npy', trues)
+        np.save(folder_path + "metrics.npy", np.array([mae, mse, rmse, mape, mspe]))
+        np.save(folder_path + "pred.npy", preds)
+        np.save(folder_path + "true.npy", trues)
 
         return
